@@ -1,0 +1,285 @@
+"""The local decompdecomp server: the GUI, its API, and the MCP endpoint agents connect to.
+
+It listens on 127.0.0.1 only. The GUI answers only the app's own window, whose user agent carries the per-launch
+secret (window.py); managed and manual agents need their own project-scoped bearer token. Host headers are checked
+on every request, so web pages can't reach it through DNS rebinding. The one other client is a browser that paired
+with `decomp serve` (sessions.py), which passes its own sessions to build(): it may come through its SSH tunnel's own
+port, but still only as 127.0.0.1 or localhost.
+
+build() sets up what the routes share (the engine, helper agents, jobs, settings, the request checks) and hands it to
+the modules in routes/, one per part of the app; what they share beyond that is in support.py.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import anyio
+from mcp.server.mcpserver import Context
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.exceptions import MCPError
+from mcp.types import ToolAnnotations
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from .. import agents as kinds
+from .. import hostenv, wine
+from ..network import NetworkError
+from . import agents, collab, routes, saves, sessions, tools, updates, window
+from .engine import RomNetwork
+from .routes import forks, life, pages, projects, rooms, setup, state
+from .support import Jobs, Settings, lanes, session_options
+
+START_PAUSE_SECONDS = 0.02  # between projects in the console work at start (consoles_start)
+
+
+def build(net: RomNetwork, home: Path, port: int, secret: str, pair: sessions.Sessions | None = None,
+          on_exit: Callable[[], None] | None = None, on_stay: Callable[[], None] | None = None):
+    """`pair`: `decomp serve`'s browser sessions. The app with its own window passes nothing, and never accepts one.
+    `on_exit`: run first when the process is about to end or restart (`decomp serve` gives its terminal back);
+    `on_stay`: run when an update's restart failed after that, and the process goes on."""
+    mcp_url = f"http://127.0.0.1:{port}/mcp"
+    build_id = (updates.installed().get("commit") or "")[:12]  # a branch install: the commit it came from
+    manager = agents.Manager(net, home, mcp_url)
+    jobs = Jobs(home / "logs" / "decomp.log")
+
+    def busy() -> bool:  # J29: the house line lands
+        """Whether a helper or a job is still working."""
+        return bool(manager.running()) or any(j["state"] == "running" for j in jobs.jobs.values())
+
+    def window_ended():
+        """The window ended without the app asking (the page found nothing working, or it crashed): quit, unless
+        helpers or a job are working; they carry on, and the tray icon or `decomp` opens the window again."""
+        if busy():
+            jobs.logger.info("window closed; helpers or a job keep working in the background")
+            return
+        jobs.logger.info("window closed; quitting")
+        quit_app()
+
+    def quit_app() -> None:
+        """Quit means quit: the window, every helper with everything it started, then the server."""
+        if on_exit is not None:
+            on_exit()
+        window.close_app()
+        manager.shutdown()
+        flush_progress()
+        wine.stop()  # (its wine server would otherwise stay up to 10 minutes after the last compile)
+        os._exit(0)
+
+    def flush_progress() -> None:
+        """Try every final save and leave a clear log entry when the user's progress folder is blocked."""
+        try:
+            for slug, error in net.progress.flush().items():
+                jobs.logger.error("could not save %s before exit: %s", slug, error)
+        except Exception:  # shutdown must continue even if the progress store itself is damaged
+            jobs.logger.exception("could not flush progress before exit")
+    window.WINDOW = window.Window(home, f"http://127.0.0.1:{port}/", secret, window_ended)
+    settings = Settings(home / "settings.json")
+    if hostenv.in_old_windows_install() and (settings.data.get("auto_update") or settings.data.get("check_updates", True)):
+        # updated here from 1.0.2 on Windows: the way back is 1.0.2, which shares these settings and mustn't update
+        # itself into this version again (README: Coming from an older version)
+        settings.data.update(auto_update=False, check_updates=False)
+        settings.save()
+    net.auto_compiler = bool(settings.data.get("auto_compiler"))
+    manager.budget = lambda: float(settings.data.get("budget_usd") or 0)
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    from . import manual_mcp
+
+    def project_for(agent_id):  # J29: the house line lands
+        """An agent's project, from the manager or the manual connections."""
+        return manager.project_of(agent_id) or manual_mcp.project_for(net, settings, agent_id)
+
+    def agent_of(ctx: Context):  # J29: the house line lands
+        """A request's agent and its slug, or the network's own error when the connection sits unassigned."""
+        headers = ctx.headers or {}
+        auth = headers.get("authorization") or headers.get("Authorization") or ""
+        agent = net.authenticate(auth.removeprefix("Bearer ").strip() or None)
+        slug = project_for(agent.id)
+        if not slug:
+            raise NetworkError("This MCP connection is no longer assigned to a project. Create a connection in Agents & models.")
+        return agent, slug
+
+    threading.Thread(target=collab.local_addresses, daemon=True).start()  # `tailscale status` can take seconds
+    # rooms this computer belongs to reconnect (members keep their place; their agents wait while the host is away)
+    net.restore_links()
+
+    def consoles_start() -> None:  # what each console does for its projects at start (Console.on_start)
+
+        # the most recently used first, with a breath between projects: with hundreds of games, the ones the user
+        # opens first are ready first, and this never stands in the way of their work  # J29: the house line lands
+        """Each console's start pass over its projects, the most recently used first."""
+        for n, row in enumerate(net.store.all(
+                "SELECT p.id, p.slug, p.root, p.config FROM projects p ORDER BY (SELECT MAX(created_at) FROM events e "
+                "WHERE e.project_id=p.id) DESC, p.id DESC")):
+            if n:
+                time.sleep(START_PAUSE_SECONDS)
+            try:
+                if net.project_missing(row):
+                    continue  # its folder is gone: only its records are left, and those are removed, not set up
+                # #260: after a restart no check is being weighed, so one saved as "checking" waits instead of spinning
+                net.rangechecks.normalise(row["slug"])
+                net.rangechecks.sweep(row["slug"])  # J16 (the verdicts move): a restart never orphans a check —
+                # the fleet's board read "waiting; since 421h" on rows the evidence had already settled
+                net.filecompilers.normalise(row["slug"])
+                if net.is_rom(row):
+                    net.rangechecks.reopen(row["slug"])
+                    # J25 (the walls cash themselves): a boot harvest resubmits every parked best whose unlock
+                    # landed while the app was away, per project in its own lane — it compiles, so it never
+                    # stands between a project's start work and the user
+                    threading.Thread(target=net.harvest_walls, args=(row["slug"],), daemon=True,
+                                     name=f"harvest-{row['slug']}").start()
+                net.console(row).on_start(net, row["slug"], log=jobs.logger.info)
+            except Exception:  # never stands between the user and the app
+                jobs.logger.exception("%s's console work at start failed", row["slug"])
+    threading.Thread(target=consoles_start, daemon=True, name="consoles-start").start()
+    saves.Autosave(net).start()  # follow work and contributions in each ROM project's authoritative progress folder
+
+    def options_now(kind: str, options: dict) -> dict | None:
+        """A resumed helper's options as they are now: an API helper's endpoint as saved, with its key (None: the
+        endpoint was removed since). A model it was started on stays: the endpoint's default would record its costs
+        against another model."""
+        if options.get("account_id"):
+            try:
+                return options | settings.account_options(kind, str(options["account_id"]))
+            except ValueError as e:
+                logging.getLogger("decompdecomp").debug(f"the saved account didn't parse ({e}); the helper restarts plain")  # J19
+                return None
+        if not kinds.get(kind).uses_endpoints:
+            return options
+        saved = settings.endpoint(str(options.get("endpoint") or "")) if options.get("endpoint") else (
+            next((e for e in settings.endpoints() if e["base_url"] == options.get("base_url")), None))
+        if saved is None and options.get("endpoint"):
+            return None
+        now = options | (session_options(saved) if saved is not None else {})
+        if options.get("picked_model"):
+            now["model"] = str(options["picked_model"])
+        return now
+    manager.options_now = options_now
+    manager.resume()  # helpers that were working when the app last stopped carry on (their records say which)
+
+    mcp = tools.build_mcp(net, agent_of, settings=settings)
+
+    async def personalized_instructions(ctx, call_next):  # J29: the house line lands
+        """A helper's own instructions folded into its initialize answer."""
+        result = await call_next(ctx)
+        if ctx.method not in {'initialize', 'server/discover'}:
+            return result
+        auth = (getattr(ctx.request, 'headers', None) or {}).get('authorization', '')
+        log = logging.getLogger("decompdecomp")
+        try:
+            agent = net.authenticate(auth.removeprefix('Bearer ').strip() or None)
+            slug = project_for(agent.id)
+            if slug:
+                instructions = manager.instructions_for(agent, slug)
+                if any(item.get("id") == agent.id for item in manual_mcp.connections(settings)):
+                    # a Vibe worker, or any chat that isn't one of the app's own helpers, has no work prompt:
+                    # the brief it gets is the project's own, so its first turn starts from the game rather
+                    # than from a project_info round trip
+                    brief = tools.project_brief(net, slug)
+                    instructions = f"{instructions}\n\n{brief}" if brief else instructions
+                return ({**result, 'instructions': instructions} if isinstance(result, dict)
+                        else result.model_copy(update={'instructions': instructions}))
+        except NetworkError as e:
+            log.debug(f"instructions stayed plain ({e})")  # J19: the silent drop says why
+        return result
+
+    mcp._lowlevel_server.middleware.append(personalized_instructions)
+
+    # Each helper sees only the work tools for its project's kind (fewer tool definitions in every request, nothing
+    # it shouldn't call).
+    from mcp_types import ListToolsResult, PaginatedRequestParams
+
+    tool_defs: list | None = None  # the server's own 49 schemas, built once (a rebuild is ~5 ms of pydantic)
+    tool_cache: dict[tuple, list] = {}
+
+    async def scoped_tools(ctx, params):  # J29: the house line lands
+        """A helper's tool list narrowed to its project's own, built once.
+
+        A connection whose token is wrong, revoked or no longer assigned to a live project is answered with a
+        JSON-RPC error naming that, never with an empty list: an empty list reads as "this server has nothing
+        to offer", and a chat that believes it stops working instead of fixing its token. The read tools also
+        carry readOnlyHint, so a client may call them freely and in parallel (they change nothing).
+        """
+        nonlocal tool_defs
+        if tool_defs is None:
+            tool_defs = await mcp.list_tools()
+            for tool in tool_defs:
+                if tool.name in tools.READ_ONLY and tool.annotations is None:
+                    tool.annotations = ToolAnnotations(readOnlyHint=True, idempotentHint=True)
+                tool.output_schema = None  # (every one of them answers in text: 6.6 KB of derived schema a chat
+                # spends tokens on and can do nothing with)
+        auth = (getattr(ctx.request, "headers", None) or {}).get("authorization", "")
+        try:
+            agent = net.authenticate(auth.removeprefix("Bearer ").strip() or None)
+        except NetworkError as e:
+            raise MCPError(-32001, f"{e} Create a connection in Agents & models and use the token it gives: that "
+                                   f"token is the only key this server takes.") from None
+        slug = project_for(agent.id)
+        if not slug:
+            raise MCPError(-32001, "This MCP connection isn't assigned to a project any more: create a connection "
+                                   "in Agents & models, on the game you want it to work on.") from None
+        names = tuple(tools.project_tools(net, slug, agent))
+        if names not in tool_cache:
+            keep = set(names)
+            tool_cache[names] = [tool for tool in tool_defs if tool.name in keep]
+        return ListToolsResult(tools=tool_cache[names])
+
+    mcp._lowlevel_server.add_request_handler("tools/list", PaginatedRequestParams, scoped_tools)
+
+    def guard(request: Request, write: bool = False) -> Response | None:
+        # a browser that paired with `decomp serve` reads like the window, through its tunnel's own port
+        # (sessions.py); writes still need the header below
+        paired = pair is not None and pair.paired(request)
+        if not paired and request.headers.get("host") not in allowed_hosts:
+            return JSONResponse({"error": "bad host"}, status_code=403)
+        if not paired and not secrets.compare_digest(window.request_token(request), secret):
+            return JSONResponse({"error": "decompdecomp only answers its own window: open it with `decomp`"},
+                                status_code=401)
+        if write and request.headers.get("x-decomp") != "1":
+            return JSONResponse({"error": "missing header"}, status_code=403)
+        return None
+
+    async def body(request: Request) -> dict:  # J29: the house line lands
+        """A request body parsed as a dict, a malformed one the empty answer."""
+        log = logging.getLogger("decompdecomp")
+        try:
+            data = await request.json()
+            return data if isinstance(data, dict) else {}
+        except ValueError as e:
+            log.debug(f"a malformed body parsed as the empty answer ({e})")  # J19
+            return {}
+
+    gui_limiter = anyio.CapacityLimiter(lanes(settings, "gui_lanes", 50))  # H8: gui_lanes retunes it, today's 50 when unset
+
+    async def call(fn, *args):  # J29: the house line lands
+        """A blocking call run on the app's own thread lane."""
+        return await anyio.to_thread.run_sync(fn, *args, limiter=gui_limiter)
+
+    def fail(e: Exception, code: int = 400) -> JSONResponse:  # J29: the house line lands
+        """An error as a JSON answer with its code."""
+        return JSONResponse({"error": str(e)}, status_code=code)
+
+    def before_restart() -> None:  # helpers stop now and resume in the new version; the window closes with the process
+        if on_exit is not None:
+            on_exit()
+        manager.shutdown()
+        flush_progress()
+
+    # the app's parts add their routes (routes/__init__.py says which is where); forks come after state and projects,
+    # whose autopilot and with_project they use
+    updater = updates.Updater(before_restart, port, secret, serve=pair is not None, restart_failed=on_stay)
+    app = routes.App(net, mcp, home, port, secret, mcp_url, build_id, manager, jobs, settings, allowed_hosts,
+                     guard, body, call, fail, updater=updater, busy=busy, quit_app=quit_app, sessions=pair)
+    for part in (pages, state, projects, forks, setup, life, rooms):
+        part.register(app)
+
+    security = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=sorted(allowed_hosts),
+                                         allowed_origins=[f"http://{h}" for h in sorted(allowed_hosts)])
+    return mcp, manager, security, quit_app
